@@ -25,7 +25,9 @@ import java.io.IOException;
 import java.io.Writer;
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.TimeZone;
 import org.runnerup.BuildConfig;
 import org.runnerup.common.util.Constants.DB;
@@ -81,7 +83,8 @@ public class TCX {
       DB.ACTIVITY.COMMENT,
       DB.ACTIVITY.START_TIME,
       DB.ACTIVITY.SPORT,
-      DB.ACTIVITY.META_DATA
+      DB.ACTIVITY.META_DATA,
+      DB.ACTIVITY.DISTANCE
     };
     Cursor cursor =
         mDB.query(DB.ACTIVITY.TABLE, aColumns, "_id = " + activityId, null, null, null, null);
@@ -135,7 +138,13 @@ public class TCX {
       String id = formatTime(startTime * 1000);
       mXML.text(id);
       mXML.endTag("", "Id");
-      exportLaps(activityId, startTime * 1000, sport);
+      // Sports without GPS (e.g. treadmill) may have a distance entered by hand after the
+      // activity. It is only stored on the activity, so pass it on to spread over the laps.
+      double manualDistance = 0;
+      if (sport != null && Sport.hasManualDistance(sport.getDbValue()) && !cursor.isNull(5)) {
+        manualDistance = cursor.getDouble(5);
+      }
+      exportLaps(activityId, startTime * 1000, sport, manualDistance);
       if (!cursor.isNull(1)) {
         notes = cursor.getString(1);
         mXML.startTag("", "Notes");
@@ -262,7 +271,9 @@ public class TCX {
     c.close();
   }
 
-  private void exportLaps(long activityId, long startTime, Sport sport) throws IOException {
+  private void exportLaps(long activityId, long startTime, Sport sport, double manualDistance)
+      throws IOException {
+    final boolean withoutGps = sport != null && Sport.isWithoutGps(sport.getDbValue());
     String[] lColumns = {DB.LAP.LAP, DB.LAP.TIME, DB.LAP.DISTANCE, DB.LAP.INTENSITY};
     Cursor cLap =
         mDB.query(
@@ -297,12 +308,43 @@ public class TCX {
     boolean lok = cLap.moveToFirst();
     boolean pok = cLocation.moveToFirst();
 
+    // Without GPS, the laps and locations have no distance of their own. If a manual distance
+    // was entered, spread it evenly over the active time of the exported trackpoints, so
+    // importers such as Strava get a distance and a moving time. Active time is counted in
+    // whole seconds, as written in the file, so the speed between trackpoints stays constant.
+    boolean spreadManualDistance = false;
+    Map<Long, Long> lapActiveSeconds = new HashMap<>();
+    long totalActiveSeconds = 0;
+    if (withoutGps && manualDistance > 0) {
+      double totalLapDistance = 0;
+      while (lok) {
+        if (exportOptions.shouldExportLap(sport.getDbValue(), cLap.getFloat(2), cLap.getLong(1))) {
+          totalLapDistance += cLap.getDouble(2);
+          lapActiveSeconds.put(cLap.getLong(0), 0L);
+        }
+        lok = cLap.moveToNext();
+      }
+      if (totalLapDistance <= 0) {
+        countActiveSeconds(activityId, pColumns, lapActiveSeconds);
+        for (long seconds : lapActiveSeconds.values()) {
+          totalActiveSeconds += seconds;
+        }
+      }
+      spreadManualDistance = totalLapDistance <= 0 && totalActiveSeconds > 0;
+      lok = cLap.moveToFirst();
+    }
+
     double totalDistance = 0;
+    double lapStartDistance = 0;
+    // Kept across laps, so the second between two laps counts; -1 after a pause
+    long lastActiveSecond = -1;
     while (lok) {
       if (exportOptions.shouldExportLap(
           sport.getDbValue(), /* distance= */ cLap.getFloat(2), /* time= */ cLap.getLong(1))) {
         long lap = cLap.getLong(0);
         while (pok && cLocation.getLong(0) != lap) {
+          // locations of a lap that isn't exported: don't count that time as active
+          lastActiveSecond = -1;
           pok = cLocation.moveToNext();
         }
         mXML.startTag("", "Lap");
@@ -314,8 +356,15 @@ public class TCX {
         mXML.startTag("", "TotalTimeSeconds");
         mXML.text("" + cLap.getLong(1));
         mXML.endTag("", "TotalTimeSeconds");
+        final double lapDistance;
+        if (spreadManualDistance) {
+          Long seconds = lapActiveSeconds.get(lap);
+          lapDistance = manualDistance * (seconds == null ? 0 : seconds) / totalActiveSeconds;
+        } else {
+          lapDistance = cLap.getDouble(2);
+        }
         mXML.startTag("", "DistanceMeters");
-        mXML.text("" + cLap.getDouble(2));
+        mXML.text("" + lapDistance);
         mXML.endTag("", "DistanceMeters");
         mXML.startTag("", "Calories");
         mXML.text("0");
@@ -334,8 +383,12 @@ public class TCX {
           double last_lat = 0;
           double last_longi = 0;
           long last_time = 0;
+          long lapActiveSecondsSoFar = 0;
           while (pok && cLocation.getLong(0) == lap) {
             int locType = cLocation.getInt(1);
+            if (locType == DB.LOCATION.TYPE_PAUSE || locType == DB.LOCATION.TYPE_RESUME) {
+              lastActiveSecond = -1;
+            }
             if (hasTrackpoints && locType == DB.LOCATION.TYPE_RESUME) {
               // Pauses handling
               mXML.endTag("", "Track");
@@ -353,25 +406,36 @@ public class TCX {
               mXML.text(formatTime(time));
               mXML.endTag("", "Time");
 
-              mXML.startTag("", "Position");
               double lat = cLocation.getDouble(4);
               double longi = cLocation.getDouble(5);
-              mXML.startTag("", "LatitudeDegrees");
-              mXML.text("" + lat);
-              mXML.endTag("", "LatitudeDegrees");
-              mXML.startTag("", "LongitudeDegrees");
-              mXML.text("" + longi);
-              mXML.endTag("", "LongitudeDegrees");
-              mXML.endTag("", "Position");
+              if (!withoutGps) {
+                // Without GPS the recorded position is just the phone's last known
+                // location, standing still; leave it out.
+                mXML.startTag("", "Position");
+                mXML.startTag("", "LatitudeDegrees");
+                mXML.text("" + lat);
+                mXML.endTag("", "LatitudeDegrees");
+                mXML.startTag("", "LongitudeDegrees");
+                mXML.text("" + longi);
+                mXML.endTag("", "LongitudeDegrees");
+                mXML.endTag("", "Position");
 
-              if (!cLocation.isNull(6)) {
-                mXML.startTag("", "AltitudeMeters");
-                mXML.text("" + cLocation.getDouble(6));
-                mXML.endTag("", "AltitudeMeters");
+                if (!cLocation.isNull(6)) {
+                  mXML.startTag("", "AltitudeMeters");
+                  mXML.text("" + cLocation.getDouble(6));
+                  mXML.endTag("", "AltitudeMeters");
+                }
               }
-              if (!cLocation.isNull(3)) {
+              if (lastActiveSecond >= 0) {
+                lapActiveSecondsSoFar += time / 1000 - lastActiveSecond;
+              }
+              lastActiveSecond = time / 1000;
+              if (spreadManualDistance) {
+                totalDistance =
+                    lapStartDistance + manualDistance * lapActiveSecondsSoFar / totalActiveSeconds;
+              } else if (!cLocation.isNull(3)) {
                 totalDistance = cLocation.getDouble(3);
-              } else {
+              } else if (!withoutGps) {
                 // Only for older activities, also increases distance when pausing
                 // Most importers do not use this info anyway
                 float[] d = {0};
@@ -485,11 +549,55 @@ public class TCX {
           mXML.endTag("", "Track");
         }
         mXML.endTag("", "Lap");
+        if (spreadManualDistance) {
+          lapStartDistance += lapDistance;
+          totalDistance = lapStartDistance;
+        }
       }
       lok = cLap.moveToNext();
     }
     cLap.close();
     cLocation.close();
+  }
+
+  /**
+   * For sports without GPS: count the active seconds of the trackpoints that exportLaps writes, per
+   * lap, the same way exportLaps counts them (whole seconds, pauses left out).
+   *
+   * @param lapActiveSeconds the exported lap ids; filled in with each lap's active seconds
+   */
+  private void countActiveSeconds(
+      long activityId, String[] pColumns, Map<Long, Long> lapActiveSeconds) {
+    PathCursor c = new PathCursor(mDB, activityId, pColumns, 9, simplifier);
+    long currentLap = Long.MIN_VALUE;
+    long lastTime = 0;
+    long lastActiveSecond = -1; // kept across laps, as in exportLaps
+    for (boolean ok = c.moveToFirst(); ok; ok = c.moveToNext()) {
+      long lap = c.getLong(0);
+      if (lap != currentLap) {
+        currentLap = lap;
+        lastTime = 0;
+      }
+      Long seconds = lapActiveSeconds.get(lap);
+      if (seconds == null) {
+        // a lap that isn't exported: don't count its time as active
+        lastActiveSecond = -1;
+        continue;
+      }
+      int locType = c.getInt(1);
+      if (locType == DB.LOCATION.TYPE_PAUSE || locType == DB.LOCATION.TYPE_RESUME) {
+        lastActiveSecond = -1;
+      }
+      long time = c.getLong(2);
+      if (locType == DB.LOCATION.TYPE_GPS && time > lastTime) {
+        if (lastActiveSecond >= 0) {
+          lapActiveSeconds.put(lap, seconds + time / 1000 - lastActiveSecond);
+        }
+        lastActiveSecond = time / 1000;
+        lastTime = time;
+      }
+    }
+    c.close();
   }
 
   public String getNotes() {
