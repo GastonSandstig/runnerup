@@ -337,14 +337,14 @@ public class TCX {
     double totalDistance = 0;
     double lapStartDistance = 0;
     // Kept across laps, so the second between two laps counts; -1 after a pause
-    long last_active_second = -1;
+    long lastActiveSecond = -1;
     while (lok) {
       if (exportOptions.shouldExportLap(
           sport.getDbValue(), /* distance= */ cLap.getFloat(2), /* time= */ cLap.getLong(1))) {
         long lap = cLap.getLong(0);
         while (pok && cLocation.getLong(0) != lap) {
           // locations of a lap that isn't exported: don't count that time as active
-          last_active_second = -1;
+          lastActiveSecond = -1;
           pok = cLocation.moveToNext();
         }
         mXML.startTag("", "Lap");
@@ -387,7 +387,7 @@ public class TCX {
           while (pok && cLocation.getLong(0) == lap) {
             int locType = cLocation.getInt(1);
             if (locType == DB.LOCATION.TYPE_PAUSE || locType == DB.LOCATION.TYPE_RESUME) {
-              last_active_second = -1;
+              lastActiveSecond = -1;
             }
             if (hasTrackpoints && locType == DB.LOCATION.TYPE_RESUME) {
               // Pauses handling
@@ -426,10 +426,10 @@ public class TCX {
                   mXML.endTag("", "AltitudeMeters");
                 }
               }
-              if (last_active_second >= 0) {
-                lapActiveSecondsSoFar += time / 1000 - last_active_second;
+              if (lastActiveSecond >= 0) {
+                lapActiveSecondsSoFar += time / 1000 - lastActiveSecond;
               }
-              last_active_second = time / 1000;
+              lastActiveSecond = time / 1000;
               if (spreadManualDistance) {
                 totalDistance =
                     lapStartDistance + manualDistance * lapActiveSecondsSoFar / totalActiveSeconds;
