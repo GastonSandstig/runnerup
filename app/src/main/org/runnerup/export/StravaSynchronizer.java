@@ -328,6 +328,7 @@ public class StravaSynchronizer extends DefaultSynchronizer implements OAuth2Ser
   private class ActivityDbInfo {
     String desc;
     String stravaType;
+    boolean trainer;
   }
 
   private ActivityDbInfo getStravaType(SQLiteDatabase db, final long mID) {
@@ -337,6 +338,8 @@ public class StravaSynchronizer extends DefaultSynchronizer implements OAuth2Ser
     ActivityDbInfo dbInfo = new ActivityDbInfo();
     dbInfo.desc = cursor.getString(0);
     dbInfo.stravaType = stravaActivityType(cursor.getInt(1));
+    // Treadmill, stationary bike and gym: tell Strava it was indoors
+    dbInfo.trainer = !cursor.isNull(1) && Sport.isWithoutGps(cursor.getInt(1));
     cursor.close();
 
     return dbInfo;
@@ -381,10 +384,13 @@ public class StravaSynchronizer extends DefaultSynchronizer implements OAuth2Ser
       filePart.setContentType("application/octet-stream");
       Part<StringWritable> activityTypePart =
           new Part<>("activity_type", new StringWritable(dbInfo.stravaType));
-      Part<?>[] parts = {dataTypePart, filePart, activityTypePart, null};
+      Part<?>[] parts = {dataTypePart, filePart, activityTypePart, null, null};
       if (!TextUtils.isEmpty(dbInfo.desc)) {
         Part<StringWritable> descPart = new Part<>("description", new StringWritable(dbInfo.desc));
         parts[3] = descPart;
+      }
+      if (dbInfo.trainer) {
+        parts[4] = new Part<>("trainer", new StringWritable("1"));
       }
       SyncHelper.postMulti(conn, parts);
 

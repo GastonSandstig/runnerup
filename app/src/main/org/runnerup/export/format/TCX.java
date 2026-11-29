@@ -81,7 +81,8 @@ public class TCX {
       DB.ACTIVITY.COMMENT,
       DB.ACTIVITY.START_TIME,
       DB.ACTIVITY.SPORT,
-      DB.ACTIVITY.META_DATA
+      DB.ACTIVITY.META_DATA,
+      DB.ACTIVITY.DISTANCE
     };
     Cursor cursor =
         mDB.query(DB.ACTIVITY.TABLE, aColumns, "_id = " + activityId, null, null, null, null);
@@ -135,7 +136,13 @@ public class TCX {
       String id = formatTime(startTime * 1000);
       mXML.text(id);
       mXML.endTag("", "Id");
-      exportLaps(activityId, startTime * 1000, sport);
+      // Sports without GPS (e.g. treadmill) may have a distance entered by hand after the
+      // activity. It is only stored on the activity, so pass it on to spread over the laps.
+      double manualDistance = 0;
+      if (sport != null && Sport.hasManualDistance(sport.getDbValue()) && !cursor.isNull(5)) {
+        manualDistance = cursor.getDouble(5);
+      }
+      exportLaps(activityId, startTime * 1000, sport, manualDistance);
       if (!cursor.isNull(1)) {
         notes = cursor.getString(1);
         mXML.startTag("", "Notes");
@@ -262,7 +269,9 @@ public class TCX {
     c.close();
   }
 
-  private void exportLaps(long activityId, long startTime, Sport sport) throws IOException {
+  private void exportLaps(long activityId, long startTime, Sport sport, double manualDistance)
+      throws IOException {
+    final boolean withoutGps = sport != null && Sport.isWithoutGps(sport.getDbValue());
     String[] lColumns = {DB.LAP.LAP, DB.LAP.TIME, DB.LAP.DISTANCE, DB.LAP.INTENSITY};
     Cursor cLap =
         mDB.query(
@@ -297,7 +306,26 @@ public class TCX {
     boolean lok = cLap.moveToFirst();
     boolean pok = cLocation.moveToFirst();
 
+    // Without GPS, the laps and locations have no distance of their own. If a manual distance
+    // was entered, spread it over the laps (by lap time) and over the trackpoints (by active
+    // time), so importers such as Strava get a distance and a moving time.
+    boolean spreadManualDistance = false;
+    long totalLapTime = 0;
+    if (withoutGps && manualDistance > 0) {
+      double totalLapDistance = 0;
+      while (lok) {
+        if (exportOptions.shouldExportLap(sport.getDbValue(), cLap.getFloat(2), cLap.getLong(1))) {
+          totalLapDistance += cLap.getDouble(2);
+          totalLapTime += cLap.getLong(1);
+        }
+        lok = cLap.moveToNext();
+      }
+      spreadManualDistance = totalLapDistance <= 0 && totalLapTime > 0;
+      lok = cLap.moveToFirst();
+    }
+
     double totalDistance = 0;
+    double lapStartDistance = 0;
     while (lok) {
       if (exportOptions.shouldExportLap(
           sport.getDbValue(), /* distance= */ cLap.getFloat(2), /* time= */ cLap.getLong(1))) {
@@ -314,8 +342,11 @@ public class TCX {
         mXML.startTag("", "TotalTimeSeconds");
         mXML.text("" + cLap.getLong(1));
         mXML.endTag("", "TotalTimeSeconds");
+        final long lapTime = cLap.getLong(1);
+        final double lapDistance =
+            spreadManualDistance ? manualDistance * lapTime / totalLapTime : cLap.getDouble(2);
         mXML.startTag("", "DistanceMeters");
-        mXML.text("" + cLap.getDouble(2));
+        mXML.text("" + lapDistance);
         mXML.endTag("", "DistanceMeters");
         mXML.startTag("", "Calories");
         mXML.text("0");
@@ -334,8 +365,13 @@ public class TCX {
           double last_lat = 0;
           double last_longi = 0;
           long last_time = 0;
+          long last_active_time = 0; // 0 after a pause, so the pause isn't counted as active
+          long lapActiveMs = 0;
           while (pok && cLocation.getLong(0) == lap) {
             int locType = cLocation.getInt(1);
+            if (locType == DB.LOCATION.TYPE_PAUSE || locType == DB.LOCATION.TYPE_RESUME) {
+              last_active_time = 0;
+            }
             if (hasTrackpoints && locType == DB.LOCATION.TYPE_RESUME) {
               // Pauses handling
               mXML.endTag("", "Track");
@@ -353,25 +389,36 @@ public class TCX {
               mXML.text(formatTime(time));
               mXML.endTag("", "Time");
 
-              mXML.startTag("", "Position");
               double lat = cLocation.getDouble(4);
               double longi = cLocation.getDouble(5);
-              mXML.startTag("", "LatitudeDegrees");
-              mXML.text("" + lat);
-              mXML.endTag("", "LatitudeDegrees");
-              mXML.startTag("", "LongitudeDegrees");
-              mXML.text("" + longi);
-              mXML.endTag("", "LongitudeDegrees");
-              mXML.endTag("", "Position");
+              if (!withoutGps) {
+                // Without GPS the recorded position is just the phone's last known
+                // location, standing still; leave it out.
+                mXML.startTag("", "Position");
+                mXML.startTag("", "LatitudeDegrees");
+                mXML.text("" + lat);
+                mXML.endTag("", "LatitudeDegrees");
+                mXML.startTag("", "LongitudeDegrees");
+                mXML.text("" + longi);
+                mXML.endTag("", "LongitudeDegrees");
+                mXML.endTag("", "Position");
 
-              if (!cLocation.isNull(6)) {
-                mXML.startTag("", "AltitudeMeters");
-                mXML.text("" + cLocation.getDouble(6));
-                mXML.endTag("", "AltitudeMeters");
+                if (!cLocation.isNull(6)) {
+                  mXML.startTag("", "AltitudeMeters");
+                  mXML.text("" + cLocation.getDouble(6));
+                  mXML.endTag("", "AltitudeMeters");
+                }
               }
-              if (!cLocation.isNull(3)) {
+              if (last_active_time > 0) {
+                lapActiveMs += time - last_active_time;
+              }
+              last_active_time = time;
+              if (spreadManualDistance) {
+                double fraction = lapTime > 0 ? lapActiveMs / (lapTime * 1000.0) : 0;
+                totalDistance = lapStartDistance + lapDistance * Math.min(1.0, fraction);
+              } else if (!cLocation.isNull(3)) {
                 totalDistance = cLocation.getDouble(3);
-              } else {
+              } else if (!withoutGps) {
                 // Only for older activities, also increases distance when pausing
                 // Most importers do not use this info anyway
                 float[] d = {0};
@@ -485,6 +532,10 @@ public class TCX {
           mXML.endTag("", "Track");
         }
         mXML.endTag("", "Lap");
+        if (spreadManualDistance) {
+          lapStartDistance += lapDistance;
+          totalDistance = lapStartDistance;
+        }
       }
       lok = cLap.moveToNext();
     }
