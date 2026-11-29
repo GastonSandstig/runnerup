@@ -56,6 +56,18 @@ jobs:
       - name: Build debug APK
         run: ./gradlew :app:assembleLatestDebug
 
+      - name: Sign APK with the fixed test key
+        # Gradle's own debug signing doesn't reliably pick up the copied key, so sign
+        # explicitly; then every test build has the same certificate and installs over the last.
+        run: |
+          APKSIGNER=/usr/local/lib/android/sdk/build-tools/${{ env.ANDROID_BUILD_TOOLS }}/apksigner
+          for apk in app/build/outputs/apk/latest/debug/*.apk; do
+            echo "Before: $apk"; $APKSIGNER verify --print-certs "$apk" | grep -i "SHA-256" || true
+            $APKSIGNER sign --ks .github/debug.keystore --ks-pass pass:android \
+              --ks-key-alias androiddebugkey --key-pass pass:android "$apk"
+            echo "After:"; $APKSIGNER verify --print-certs "$apk" | grep -i "SHA-256"
+          done
+
       - name: Upload APK
         uses: actions/upload-artifact@v7
         with:
