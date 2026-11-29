@@ -561,8 +561,8 @@ public class TCX {
   }
 
   /**
-   * For sports without GPS: count the active seconds of the trackpoints that exportLaps writes,
-   * per lap, the same way exportLaps counts them (whole seconds, pauses left out).
+   * For sports without GPS: count the active seconds of the trackpoints that exportLaps writes, per
+   * lap, the same way exportLaps counts them (whole seconds, pauses left out).
    *
    * @param lapActiveSeconds the exported lap ids; filled in with each lap's active seconds
    */
