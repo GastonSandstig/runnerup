@@ -308,7 +308,8 @@ public class TCX {
     boolean lok = cLap.moveToFirst();
     boolean pok = cLocation.moveToFirst();
 
-    // Without GPS, the laps and locations have no distance of their own. If a manual distance
+    // Without GPS, the laps and locations have no distance of their own (or only GPS noise, if
+    // the activity was recorded as another sport and changed afterwards). If a manual distance
     // was entered, spread it evenly over the active time of the exported trackpoints, so
     // importers such as Strava get a distance and a moving time. Active time is counted in
     // whole seconds, as written in the file, so the speed between trackpoints stays constant.
@@ -316,21 +317,17 @@ public class TCX {
     Map<Long, Long> lapActiveSeconds = new HashMap<>();
     long totalActiveSeconds = 0;
     if (withoutGps && manualDistance > 0) {
-      double totalLapDistance = 0;
       while (lok) {
         if (exportOptions.shouldExportLap(sport.getDbValue(), cLap.getFloat(2), cLap.getLong(1))) {
-          totalLapDistance += cLap.getDouble(2);
           lapActiveSeconds.put(cLap.getLong(0), 0L);
         }
         lok = cLap.moveToNext();
       }
-      if (totalLapDistance <= 0) {
-        countActiveSeconds(activityId, pColumns, lapActiveSeconds);
-        for (long seconds : lapActiveSeconds.values()) {
-          totalActiveSeconds += seconds;
-        }
+      countActiveSeconds(activityId, pColumns, lapActiveSeconds);
+      for (long seconds : lapActiveSeconds.values()) {
+        totalActiveSeconds += seconds;
       }
-      spreadManualDistance = totalLapDistance <= 0 && totalActiveSeconds > 0;
+      spreadManualDistance = totalActiveSeconds > 0;
       lok = cLap.moveToFirst();
     }
 
