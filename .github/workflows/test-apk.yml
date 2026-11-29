@@ -1,0 +1,63 @@
+name: Test APK
+
+# Fork-only workflow: builds an installable debug APK (org.runnerup.debug, installs next to
+# the official app) for pushes to test/** branches. Signed with the fixed debug key in
+# .github/debug.keystore (public, test builds only) so each new build installs over the last.
+
+on:
+  push:
+    branches:
+      - test/**
+  workflow_dispatch:
+
+env:
+  ANDROID_API: 37.1
+  ANDROID_BUILD_TOOLS: 37.0.0
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up JDK
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+
+      - name: Git LFS Pull
+        run: git lfs pull
+
+      - name: Setup Android SDK
+        run: |
+          echo "ANDROID_HOME=/usr/local/lib/android/sdk" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=/usr/local/lib/android/sdk" >> $GITHUB_ENV
+          echo "/usr/local/lib/android/sdk/cmdline-tools/latest/bin" >> $GITHUB_PATH
+          echo "/usr/local/lib/android/sdk/platform-tools" >> $GITHUB_PATH
+
+      - name: Install Android SDK components
+        run: |
+          yes | sdkmanager --licenses
+          sdkmanager "platforms;android-${{ env.ANDROID_API }}"
+          sdkmanager "build-tools;${{ env.ANDROID_BUILD_TOOLS }}"
+
+      - name: Prepare builddir
+        run: |
+          touch $GITHUB_WORKSPACE/mapbox.properties $GITHUB_WORKSPACE/dropbox.properties $GITHUB_WORKSPACE/runalyze.properties
+          mkdir -p ~/.android
+          cp .github/debug.keystore ~/.android/debug.keystore
+          chmod +x gradlew
+
+      - name: Check Java code style
+        run: ./gradlew spotlessCheck
+
+      - name: Build debug APK
+        run: ./gradlew :app:assembleLatestDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: runnerup-test-apk
+          path: app/build/outputs/apk/latest/debug/*.apk
